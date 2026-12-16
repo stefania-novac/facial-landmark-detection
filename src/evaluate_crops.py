@@ -3,6 +3,7 @@ import cv2
 import dlib
 import mediapipe as mp
 import numpy as np
+import csv
 
 from pathlib import Path
 
@@ -33,8 +34,7 @@ DLIB_MODEL_PATH = Path(
 
 RESULTS_PATH = Path("results/crop_landmark_comparison.csv")
 
-PADDING_RATIO = 0.25
-
+PADDING_RATIO = 0.2
 
 # Initialize models
 dlib_predictor = dlib.shape_predictor(str(DLIB_MODEL_PATH))
@@ -45,7 +45,7 @@ face_mesh = mp_face_mesh.FaceMesh(
     static_image_mode=True,
     max_num_faces=10,
     refine_landmarks=True,
-    min_detection_confidence=0.2
+    min_detection_confidence=0.1
 )
 
 
@@ -258,154 +258,363 @@ def print_metrics(name, ground_truth, prediction):
         f"{inner_face_nme:.4f} ({inner_face_nme * 100:.2f}%)"
     )
 
+def get_metrics(ground_truth, prediction):
+    """Calculate all landmark evaluation metrics."""
+
+    metrics = {
+        "overall_nme": calculate_nme(
+            ground_truth, prediction
+        ),
+        "inner_face_nme": calculate_nme_inner_face(
+            ground_truth, prediction
+        )
+    }
+
+    regional = calculate_nme_per_region(
+        ground_truth, prediction
+    )
+
+    for region, value in regional.items():
+        metrics[f"{region}_nme"] = value
+
+    return metrics
+
+
+def create_result_row(image_name):
+    """Initialize a result row for one image."""
+
+    return {
+        "image": image_name,
+        "dlib_status": "not_processed",
+        "mp_status": "not_processed",
+        "mp_faces_detected": 0,
+        "mp_iou": None,
+        "dlib_error": None,
+        "mp_error": None
+    }
+
+
+def calculate_summary(rows, metric_names):
+    """Calculate mean and standard deviation for each metric."""
+
+    summary = []
+
+    for algorithm in ("dlib", "mp"):
+
+        for subset_name in ("all_valid", "common"):
+
+            if subset_name == "all_valid":
+                selected = [
+                    row for row in rows
+                    if row[f"{algorithm}_status"] == "ok"
+                ]
+            else:
+                selected = [
+                    row for row in rows
+                    if row["dlib_status"] == "ok"
+                    and row["mp_status"] == "ok"
+                ]
+
+            for metric in metric_names:
+
+                values = np.array([
+                    row[f"{algorithm}_{metric}"]
+                    for row in selected
+                ], dtype=np.float64)
+
+                if len(values) == 0:
+                    mean = None
+                    std = None
+                else:
+                    mean = float(np.mean(values))
+                    std = float(np.std(values))
+
+                summary.append({
+                    "algorithm": algorithm,
+                    "subset": subset_name,
+                    "metric": metric,
+                    "valid_images": len(values),
+                    "mean": mean,
+                    "std": std
+                })
+
+    return summary
+
+
+def save_results(rows, summary):
+    """Save individual and aggregated results to CSV."""
+
+    RESULTS_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    summary_path = RESULTS_PATH.with_name(
+        "crop_landmark_summary.csv"
+    )
+
+    # Individual results
+    fieldnames = list(dict.fromkeys(
+        key
+        for row in rows
+        for key in row.keys()
+    ))
+
+    with RESULTS_PATH.open(
+        "w", newline="", encoding="utf-8"
+    ) as f:
+
+        writer = csv.DictWriter(
+            f,
+            fieldnames=fieldnames
+        )
+
+        writer.writeheader()
+        writer.writerows(rows)
+
+    # Aggregated results
+    with summary_path.open(
+        "w", newline="", encoding="utf-8"
+    ) as f:
+
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "algorithm",
+                "subset",
+                "metric",
+                "valid_images",
+                "mean",
+                "std"
+            ]
+        )
+
+        writer.writeheader()
+        writer.writerows(summary)
+
+    print(f"\nIndividual results saved to: {RESULTS_PATH}")
+    print(f"Summary saved to: {summary_path}")
 
 def main():
 
+    rows = []
+
+    metric_names = [
+        "overall_nme",
+        "face_contour_nme",
+        "eyebrows_nme",
+        "nose_nme",
+        "eyes_nme",
+        "mouth_nme",
+        "inner_face_nme"
+    ]
+
     try:
-        # Read first test image
         with ANNOTATION_PATH.open("r") as f:
-            values = f.readline().strip().split()
 
-        bbox = np.array(
-            values[196:200],
-            dtype=np.float32
-        )
+            annotations = f.readlines()
 
-        image_path = IMAGES_ROOT / values[-1]
+        total_images = len(annotations)
 
-        image = cv2.imread(str(image_path))
+        print(f"Total test images: {total_images}")
+        print(f"Crop padding: {PADDING_RATIO * 100:.0f}%")
+        print("Starting landmark evaluation...\n")
 
-        if image is None:
-            raise FileNotFoundError(
-                f"Could not read image: {image_path}"
-            )
+        for index, line in enumerate(annotations):
 
-        # Create crop
-        crop, origin, crop_bbox = crop_face(
-            image,
-            bbox
-        )
+            values = line.strip().split()
 
-        if crop.size == 0:
-            raise ValueError("Generated crop is empty.")
+            if len(values) < 207:
+                print(f"Skipping invalid annotation at line {index + 1}")
+                continue
 
-        # Ground-truth landmarks
-        gt_98 = np.array(
-            values[:196],
-            dtype=np.float32
-        ).reshape(98, 2)
+            image_name = values[-1]
+            row = create_result_row(image_name)
 
-        gt_68 = wflw_98_to_68(gt_98)
+            try:
+                # Load image
+                image_path = IMAGES_ROOT / image_name
+                image = cv2.imread(str(image_path))
 
-        # --- dlib ---
-        dlib_points = predict_dlib_landmarks(
-            crop,
-            dlib_predictor,
-            crop_bbox
-        )
+                if image is None:
+                    raise FileNotFoundError(
+                        f"Could not read image: {image_path}"
+                    )
 
-        dlib_points_original = convert_to_original_coordinates(
-            dlib_points,
-            origin
-        )
-
-        # --- MediaPipe ---
-        mp_points_468, mp_num_faces, mp_best_iou = (
-            predict_mediapipe_landmarks(
-                crop,
-                face_mesh,
-                crop_bbox
-            )
-        )
-
-        print(f"Image: {values[-1]}")
-
-        print("\n--- Detection information ---")
-        print(
-            "dlib: Ground-truth bounding box supplied "
-            "(face detection not performed)"
-        )
-
-        print(f"MediaPipe faces detected: {mp_num_faces}")
-
-        if mp_points_468 is not None:
-            print(f"Selected MediaPipe face IoU: {mp_best_iou:.4f}")
-            mp_points = mediapipe_468_to_68(mp_points_468)
-
-            mp_points_original = convert_to_original_coordinates(
-                mp_points,
-                origin
-            )
-
-        else:
-            mp_points_original = None
-
-            if mp_num_faces == 0:
-                print("MediaPipe status: no_face")
-            else:
-                print("MediaPipe status: association_failed")
-
-        # --- Evaluation ---
-        print("\n--- Landmark evaluation ---")
-
-        print_metrics(
-            "DLIB",
-            gt_68,
-            dlib_points_original
-        )
-
-        if mp_points_original is not None:
-
-            print_metrics(
-                "MEDIAPIPE",
-                gt_68,
-                mp_points_original
-            )
-
-        else:
-            print("\nMediaPipe: NME unavailable.")
-
-        # --- Visualization ---
-        visualization = image.copy()
-
-        # Ground truth: green
-        for x, y in gt_68:
-            cv2.circle(
-                visualization,
-                (int(x), int(y)),
-                2,
-                (0, 255, 0),
-                -1
-            )
-
-        # dlib: blue
-        for x, y in dlib_points_original:
-            cv2.circle(
-                visualization,
-                (int(x), int(y)),
-                2,
-                (255, 0, 0),
-                -1
-            )
-
-        # MediaPipe: red
-        if mp_points_original is not None:
-            for x, y in mp_points_original:
-                cv2.circle(
-                    visualization,
-                    (int(x), int(y)),
-                    2,
-                    (0, 0, 255),
-                    -1
+                # Read ground-truth bounding box
+                bbox = np.array(
+                    values[196:200],
+                    dtype=np.float32
                 )
 
-        cv2.imshow("Landmark comparison", visualization)
-        cv2.waitKey(0)
-        cv2.destroyAllWindows()
+                # Create crop
+                crop, origin, crop_bbox = crop_face(
+                    image,
+                    bbox
+                )
+
+                if crop.size == 0:
+                    raise ValueError("Generated crop is empty.")
+
+                # Ground-truth landmarks: 98 -> 68
+                gt_98 = np.array(
+                    values[:196],
+                    dtype=np.float32
+                ).reshape(98, 2)
+
+                gt_68 = wflw_98_to_68(gt_98)
+
+                # ---------------------------------
+                # DLIB
+                # ---------------------------------
+
+                try:
+                    dlib_points = predict_dlib_landmarks(
+                        crop,
+                        dlib_predictor,
+                        crop_bbox
+                    )
+
+                    dlib_points = convert_to_original_coordinates(
+                        dlib_points,
+                        origin
+                    )
+
+                    dlib_metrics = get_metrics(
+                        gt_68,
+                        dlib_points
+                    )
+
+                    row["dlib_status"] = "ok"
+
+                    for metric, value in dlib_metrics.items():
+                        row[f"dlib_{metric}"] = float(value)
+
+                except Exception as error:
+                    row["dlib_status"] = "error"
+                    row["dlib_error"] = str(error)
+
+                # ---------------------------------
+                # MEDIAPIPE
+                # ---------------------------------
+
+                try:
+                    mp_points_468, num_faces, best_iou = (
+                        predict_mediapipe_landmarks(
+                            crop,
+                            face_mesh,
+                            crop_bbox
+                        )
+                    )
+
+                    row["mp_faces_detected"] = num_faces
+                    row["mp_iou"] = float(best_iou)
+
+                    if mp_points_468 is None:
+
+                        if num_faces == 0:
+                            row["mp_status"] = "no_face"
+                        else:
+                            row["mp_status"] = "association_failed"
+
+                    else:
+                        mp_points = mediapipe_468_to_68(
+                            mp_points_468
+                        )
+
+                        mp_points = convert_to_original_coordinates(
+                            mp_points,
+                            origin
+                        )
+
+                        mp_metrics = get_metrics(
+                            gt_68,
+                            mp_points
+                        )
+
+                        row["mp_status"] = "ok"
+
+                        for metric, value in mp_metrics.items():
+                            row[f"mp_{metric}"] = float(value)
+
+                except Exception as error:
+                    row["mp_status"] = "error"
+                    row["mp_error"] = str(error)
+
+            except Exception as error:
+                row["dlib_status"] = "image_error"
+                row["mp_status"] = "image_error"
+                row["dlib_error"] = str(error)
+
+            rows.append(row)
+
+            # Progress
+            if (index + 1) % 50 == 0 or index + 1 == total_images:
+
+                dlib_success = sum(
+                    r["dlib_status"] == "ok"
+                    for r in rows
+                )
+
+                mp_success = sum(
+                    r["mp_status"] == "ok"
+                    for r in rows
+                )
+
+                print(
+                    f"Processed {index + 1}/{total_images} | "
+                    f"dlib valid: {dlib_success} | "
+                    f"MediaPipe valid: {mp_success}"
+                )
+
+        # ---------------------------------
+        # SUMMARY
+        # ---------------------------------
+
+        summary = calculate_summary(
+            rows,
+            metric_names
+        )
+
+        save_results(rows, summary)
+
+        print("\n--- FINAL RESULTS ---")
+
+        for algorithm in ("dlib", "mp"):
+
+            valid = sum(
+                row[f"{algorithm}_status"] == "ok"
+                for row in rows
+            )
+
+            print(
+                f"{algorithm.upper()}: "
+                f"{valid}/{len(rows)} valid predictions"
+            )
+
+        print("\n--- SUMMARY ---")
+
+        for item in summary:
+
+            if item["metric"] != "overall_nme":
+                continue
+
+            mean = item["mean"]
+            std = item["std"]
+
+            if mean is None:
+                continue
+
+            print(
+                f"{item['algorithm'].upper()} | "
+                f"{item['subset']} | "
+                f"N={item['valid_images']} | "
+                f"NME={mean:.4f} | "
+                f"STD={std:.4f}"
+            )
 
     finally:
         face_mesh.close()
-
 
 if __name__ == "__main__":
     main()
