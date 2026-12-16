@@ -45,7 +45,6 @@ def draw_results(image, face, landmarks):
 
         cv2.circle(image, (x, y), 5, (0, 0, 255), -1)
 
-        """
         cv2.putText(
             image,
             str(i),
@@ -53,9 +52,8 @@ def draw_results(image, face, landmarks):
             cv2.FONT_HERSHEY_SIMPLEX,
             1,
             (255, 0, 0),
-            1
+            2
         )
-        """
 
     return image
 
