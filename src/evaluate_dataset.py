@@ -31,7 +31,7 @@ DLIB_MODEL_PATH = Path(
     "models/shape_predictor_68_face_landmarks.dat"
 )
 
-RESULTS_PATH = Path("results/detection_comparison.csv")
+RESULTS_PATH = Path("results/detection_comparison_upsample1_conf01.csv")
 
 def calculate_iou(box_a, box_b):
     """
@@ -133,7 +133,7 @@ face_mesh = mp_face_mesh.FaceMesh(
     static_image_mode=True,
     max_num_faces=10,
     refine_landmarks=True,
-    min_detection_confidence=0.5
+    min_detection_confidence=0.1
 )
 
 def save_mediapipe_debug(image, bbox, results, image_name, output_dir):
