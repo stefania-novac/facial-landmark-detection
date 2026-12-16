@@ -3,6 +3,7 @@ import dlib
 import mediapipe as mp
 import numpy as np
 import csv
+import time
 
 from pathlib import Path
 
@@ -30,6 +31,7 @@ DLIB_MODEL_PATH = Path(
     "models/shape_predictor_68_face_landmarks.dat"
 )
 
+RESULTS_PATH = Path("results/detection_comparison.csv")
 
 def calculate_iou(box_a, box_b):
     """
@@ -246,119 +248,292 @@ def save_mediapipe_debug(image, bbox, results, image_name, output_dir):
 
 # Test MediaPipe face selection on the first 100 test images
 
-tested = 0
-detected = 0
+# tested = 0
+# detected = 0
 
-no_face_detected = 0
-association_failed = 0
+# no_face_detected = 0
+# association_failed = 0
 
-debug_dir = Path("results/debug_mediapipe")
-debug_dir.mkdir(parents=True, exist_ok=True)
+# debug_dir = Path("results/debug_mediapipe")
+# debug_dir.mkdir(parents=True, exist_ok=True)
 
-debug_saved = 0
+# debug_saved = 0
 
-with ANNOTATION_PATH.open("r") as f:
-    for line in f:
-        values = line.strip().split()
+# with ANNOTATION_PATH.open("r") as f:
+#     for line in f:
+#         values = line.strip().split()
 
-        bbox = np.array(
-            values[196:200], dtype=np.float32
-        )
+#         bbox = np.array(
+#             values[196:200], dtype=np.float32
+#         )
 
-        image_path = IMAGES_ROOT / values[-1]
-        image = cv2.imread(str(image_path))
+#         image_path = IMAGES_ROOT / values[-1]
+#         image = cv2.imread(str(image_path))
 
-        if image is None:
-            continue
+#         if image is None:
+#             continue
 
-        rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+#         rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
-        height, width = image.shape[:2]
+#         height, width = image.shape[:2]
 
-        results = face_mesh.process(rgb_image)
+#         results = face_mesh.process(rgb_image)
 
-        selected_face, best_iou = select_mediapipe_face_test(
-            results, bbox, width, height
-        )
+#         selected_face, best_iou = select_mediapipe_face_test(
+#             results, bbox, width, height
+#         )
 
-        if not results.multi_face_landmarks:
-            no_face_detected += 1
+#         if not results.multi_face_landmarks:
+#             no_face_detected += 1
         
-        elif selected_face is None:
-            association_failed += 1
+#         elif selected_face is None:
+#             association_failed += 1
 
-        if selected_face is None and debug_saved < 10:
-            save_mediapipe_debug(
-                image,
-                bbox,
-                results,
-                values[-1],
-                debug_dir
+#         if selected_face is None and debug_saved < 10:
+#             save_mediapipe_debug(
+#                 image,
+#                 bbox,
+#                 results,
+#                 values[-1],
+#                 debug_dir
+#             )
+
+#             debug_saved += 1
+
+#         if selected_face is None:
+#             print(
+#                 f"FAILED: {values[-1]} | "
+#                 f"MP faces: {len(results.multi_face_landmarks or [])} | "
+#                 f"Best IoU: {best_iou:.3f}"
+#             )
+
+#         tested += 1
+
+#         if results.multi_face_landmarks:
+#             print(
+#                 f"{values[-1]} | "
+#                 f"MP faces: {len(results.multi_face_landmarks)} | "
+#                 f"Best IoU: {best_iou:.3f}"
+#             )
+#         else:
+#             print(f"{values[-1]} | MP faces: 0")
+
+#         if selected_face is not None:
+#             detected += 1
+
+#             points = np.array([
+#                 [point.x * width, point.y * height]
+#                 for point in selected_face.landmark
+#             ])
+
+#             selected_bbox = (
+#                 points[:, 0].min(),
+#                 points[:, 1].min(),
+#                 points[:, 0].max(),
+#                 points[:, 1].max()
+#             )
+
+#             iou = calculate_iou(bbox, selected_bbox)
+
+#             print(
+#                 f"{values[-1]} | "
+#                 f"IoU: {iou:.3f}"
+#             )
+
+#         if tested == 100:
+#             break
+
+# print("\n--- MediaPipe detection analysis ---")
+# print(f"Tested images: {tested}")
+# print(f"Correctly associated faces: {detected}")
+# print(f"No face detected: {no_face_detected}")
+# print(f"Face association failed: {association_failed}")
+
+# print(
+#     f"Detection rate: "
+#     f"{detected / tested * 100:.2f}%"
+# )
+
+# print(
+#     f"No face rate: "
+#     f"{no_face_detected / tested * 100:.2f}%"
+# )
+
+# print(
+#     f"Association failure rate: "
+#     f"{association_failed / tested * 100:.2f}%"
+# )
+
+# Evaluate dlib and MediaPipe on the full WFLW test set
+
+tested = 0
+
+dlib_detected = 0
+dlib_no_face = 0
+dlib_association_failed = 0
+
+mp_detected = 0
+mp_no_face = 0
+mp_association_failed = 0
+
+dlib_total_time = 0.0
+mediapipe_total_time = 0.0
+
+RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+try:
+    with ANNOTATION_PATH.open("r") as annotation_file, \
+         RESULTS_PATH.open("w", newline="", encoding="utf-8") as csv_file:
+
+        fieldnames = [
+            "image_name",
+            "dlib_num_faces",
+            "dlib_status",
+            "dlib_iou",
+            "dlib_time_seconds",
+            "mediapipe_num_faces",
+            "mediapipe_status",
+            "mediapipe_iou",
+            "mediapipe_time_seconds"
+        ]
+
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        writer.writeheader()
+
+        for line in annotation_file:
+            values = line.strip().split()
+
+            bbox = np.array(values[196:200], dtype=np.float32)
+            image_name = values[-1]
+
+            image_path = IMAGES_ROOT / image_name
+            image = cv2.imread(str(image_path))
+
+            if image is None:
+                print(f"WARNING: Could not read {image_name}")
+                continue
+
+            height, width = image.shape[:2]
+
+            # --- dlib ---
+            start_time = time.perf_counter()
+
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            dlib_faces = dlib_detector(gray, 1)
+
+            selected_dlib_face = select_dlib_face(dlib_faces, bbox)
+
+            dlib_time = time.perf_counter() - start_time
+            dlib_total_time += dlib_time
+
+            dlib_iou = 0.0
+
+            if len(dlib_faces) == 0:
+                dlib_no_face += 1
+                dlib_status = "no_face"
+
+            elif selected_dlib_face is None:
+                dlib_association_failed += 1
+                dlib_status = "association_failed"
+
+            else:
+                dlib_detected += 1
+                dlib_status = "detected"
+
+                selected_bbox = (
+                    selected_dlib_face.left(),
+                    selected_dlib_face.top(),
+                    selected_dlib_face.right(),
+                    selected_dlib_face.bottom()
+                )
+
+                dlib_iou = calculate_iou(bbox, selected_bbox)
+
+            # --- MediaPipe ---
+            start_time = time.perf_counter()
+
+            rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            mp_results = face_mesh.process(rgb_image)
+
+            mp_faces = mp_results.multi_face_landmarks or []
+
+            selected_mp_face, mp_iou = select_mediapipe_face_test(
+                mp_results, bbox, width, height
             )
 
-            debug_saved += 1
+            mp_time = time.perf_counter() - start_time
+            mediapipe_total_time += mp_time
 
-        if selected_face is None:
-            print(
-                f"FAILED: {values[-1]} | "
-                f"MP faces: {len(results.multi_face_landmarks or [])} | "
-                f"Best IoU: {best_iou:.3f}"
-            )
+            if len(mp_faces) == 0:
+                mp_no_face += 1
+                mp_status = "no_face"
 
-        tested += 1
+            elif selected_mp_face is None:
+                mp_association_failed += 1
+                mp_status = "association_failed"
 
-        if results.multi_face_landmarks:
-            print(
-                f"{values[-1]} | "
-                f"MP faces: {len(results.multi_face_landmarks)} | "
-                f"Best IoU: {best_iou:.3f}"
-            )
-        else:
-            print(f"{values[-1]} | MP faces: 0")
+            else:
+                mp_detected += 1
+                mp_status = "detected"
 
-        if selected_face is not None:
-            detected += 1
+            # --- Save per-image results ---
+            writer.writerow({
+                "image_name": image_name,
+                "dlib_num_faces": len(dlib_faces),
+                "dlib_status": dlib_status,
+                "dlib_iou": round(dlib_iou, 4),
+                "dlib_time_seconds": round(dlib_time, 6),
+                "mediapipe_num_faces": len(mp_faces),
+                "mediapipe_status": mp_status,
+                "mediapipe_iou": round(mp_iou, 4),
+                "mediapipe_time_seconds": round(mp_time, 6)
+            })
 
-            points = np.array([
-                [point.x * width, point.y * height]
-                for point in selected_face.landmark
-            ])
+            tested += 1
 
-            selected_bbox = (
-                points[:, 0].min(),
-                points[:, 1].min(),
-                points[:, 0].max(),
-                points[:, 1].max()
-            )
+            if tested % 100 == 0:
+                print(f"Processed {tested} / 2500 images...")
 
-            iou = calculate_iou(bbox, selected_bbox)
+finally:
+    try:
+        face_mesh.close()
+    except ValueError as e:
+        print(f"MediaPipe cleanup warning: {e}")
 
-            print(
-                f"{values[-1]} | "
-                f"IoU: {iou:.3f}"
-            )
-
-        if tested == 100:
-            break
-
-print("\n--- MediaPipe detection analysis ---")
+# --- Detection summary ---
+print("\n--- Detection comparison ---")
 print(f"Tested images: {tested}")
-print(f"Correctly associated faces: {detected}")
-print(f"No face detected: {no_face_detected}")
-print(f"Face association failed: {association_failed}")
+
+print("\nDLIB")
+print(f"Correctly associated: {dlib_detected}")
+print(f"No face detected: {dlib_no_face}")
+print(f"Association failed: {dlib_association_failed}")
+print(f"Detection rate: {dlib_detected / tested * 100:.2f}%")
+
+print("\nMEDIAPIPE")
+print(f"Correctly associated: {mp_detected}")
+print(f"No face detected: {mp_no_face}")
+print(f"Association failed: {mp_association_failed}")
+print(f"Detection rate: {mp_detected / tested * 100:.2f}%")
+
+# --- Execution time summary ---
+print("\n--- Execution time comparison ---")
+
+print(f"dlib total time: {dlib_total_time:.3f} seconds")
+print(f"MediaPipe total time: {mediapipe_total_time:.3f} seconds")
 
 print(
-    f"Detection rate: "
-    f"{detected / tested * 100:.2f}%"
+    f"dlib average time per image: "
+    f"{dlib_total_time / tested * 1000:.3f} ms"
 )
 
 print(
-    f"No face rate: "
-    f"{no_face_detected / tested * 100:.2f}%"
+    f"MediaPipe average time per image: "
+    f"{mediapipe_total_time / tested * 1000:.3f} ms"
 )
 
-print(
-    f"Association failure rate: "
-    f"{association_failed / tested * 100:.2f}%"
-)
-face_mesh.close()
+print(f"\nResults saved to: {RESULTS_PATH}")
+
+# --- Consistency checks ---
+assert dlib_detected + dlib_no_face + dlib_association_failed == tested
+assert mp_detected + mp_no_face + mp_association_failed == tested

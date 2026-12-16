@@ -8,3 +8,6 @@ __pycache__/
 *.bz2
 data/
 results/
+!results/
+results/*
+!results/detection_comparison.csv
