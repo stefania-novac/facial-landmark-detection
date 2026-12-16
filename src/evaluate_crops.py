@@ -45,7 +45,7 @@ face_mesh = mp_face_mesh.FaceMesh(
     static_image_mode=True,
     max_num_faces=10,
     refine_landmarks=True,
-    min_detection_confidence=0.1
+    min_detection_confidence=0.2
 )
 
 
@@ -258,16 +258,21 @@ def print_metrics(name, ground_truth, prediction):
         f"{inner_face_nme:.4f} ({inner_face_nme * 100:.2f}%)"
     )
 
+FAILURE_THRESHOLD = 0.10
+
 def get_metrics(ground_truth, prediction):
     """Calculate all landmark evaluation metrics."""
 
+    overall_nme = calculate_nme(
+        ground_truth, prediction
+    )
+
     metrics = {
-        "overall_nme": calculate_nme(
-            ground_truth, prediction
-        ),
+        "overall_nme": overall_nme,
         "inner_face_nme": calculate_nme_inner_face(
             ground_truth, prediction
-        )
+        ),
+        "failure_rate": float(overall_nme > FAILURE_THRESHOLD)
     }
 
     regional = calculate_nme_per_region(
@@ -340,6 +345,78 @@ def calculate_summary(rows, metric_names):
 
     return summary
 
+def calculate_ced(rows):
+    """Calculate CED for all valid predictions and common subset."""
+
+    ced_results = []
+
+    thresholds = np.arange(0.0, 0.101, 0.001)
+
+    for algorithm in ("dlib", "mp"):
+
+        for subset_name in ("all_valid", "common"):
+
+            if subset_name == "all_valid":
+                selected = [
+                    row for row in rows
+                    if row[f"{algorithm}_status"] == "ok"
+                ]
+            else:
+                selected = [
+                    row for row in rows
+                    if row["dlib_status"] == "ok"
+                    and row["mp_status"] == "ok"
+                ]
+
+            errors = np.array([
+                row[f"{algorithm}_overall_nme"]
+                for row in selected
+            ], dtype=np.float64)
+
+            if len(errors) == 0:
+                continue
+
+            for threshold in thresholds:
+
+                ced_value = np.mean(errors <= threshold)
+
+                ced_results.append({
+                    "algorithm": algorithm,
+                    "subset": subset_name,
+                    "threshold": float(threshold),
+                    "ced": float(ced_value),
+                    "ced_percentage": float(ced_value * 100),
+                    "valid_images": len(errors)
+                })
+
+    return ced_results
+
+def save_ced_results(ced_results):
+
+    ced_path = RESULTS_PATH.with_name(
+        "crop_landmark_ced.csv"
+    )
+
+    with ced_path.open(
+        "w", newline="", encoding="utf-8"
+    ) as f:
+
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "algorithm",
+                "subset",
+                "threshold",
+                "ced",
+                "ced_percentage",
+                "valid_images"
+            ]
+        )
+
+        writer.writeheader()
+        writer.writerows(ced_results)
+
+    print(f"CED results saved to: {ced_path}")
 
 def save_results(rows, summary):
     """Save individual and aggregated results to CSV."""
@@ -406,7 +483,8 @@ def main():
         "nose_nme",
         "eyes_nme",
         "mouth_nme",
-        "inner_face_nme"
+        "inner_face_nme",
+        "failure_rate"
     ]
 
     try:
@@ -576,7 +654,10 @@ def main():
             metric_names
         )
 
+        ced_results = calculate_ced(rows)
+
         save_results(rows, summary)
+        save_ced_results(ced_results)
 
         print("\n--- FINAL RESULTS ---")
 
